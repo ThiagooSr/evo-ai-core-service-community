@@ -5,6 +5,7 @@ import (
 	"errors"
 	"evo-ai-core-service/internal/config"
 	"evo-ai-core-service/internal/httpclient"
+	apierrors "evo-ai-core-service/internal/httpclient/errors"
 	errorsPostgres "evo-ai-core-service/internal/infra/postgres"
 	"evo-ai-core-service/internal/utils/contextutils"
 	"evo-ai-core-service/internal/utils/stringutils"
@@ -14,6 +15,8 @@ import (
 	"evo-ai-core-service/pkg/evoextensions/runtimecontext"
 	"fmt"
 	"net/http"
+	neturl "net/url"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -26,6 +29,9 @@ type CustomMcpServerService interface {
 	Delete(ctx context.Context, id uuid.UUID) (bool, error)
 	GetByAgentConfig(ctx context.Context, serverIDs []uuid.UUID) ([]*model.CustomMcpServer, error)
 	Test(ctx context.Context, id uuid.UUID) (*model.CustomMcpServerTestResponse, error)
+	// EVO-1739: stateless test of an UNSAVED server's url/headers, so the wizard can
+	// "test before save". Reuses the same processor MCP handshake as Test.
+	TestConnection(ctx context.Context, url string, headers map[string]string) (*model.TestResult, error)
 }
 
 type customMcpServerService struct {
@@ -152,18 +158,11 @@ func (s *customMcpServerService) discoverTools(ctx context.Context, request mode
 		"Authorization": fmt.Sprintf("Bearer %s", token),
 	}
 
-	// EVO-1623 (GO-4): propagate the active tenant id to the processor
-	// so its runtime_context middleware (PY-1) can authorize the call.
-	// The community runtimecontext returns "" in standalone builds; we
-	// only attach the header when an enterprise scope has bound a real
-	// tenant id, satisfying the "no tenant → omit header" AC.
-	//
-	// The header name is the literal `X-Evo-Tenant-Id` — keep in sync
-	// with `tenant.HeaderTenantID` in evo-enterprise-licensing-go. We
-	// intentionally do NOT import the enterprise SDK constant here to
-	// preserve the community/enterprise decoupling that `runtimecontext`
-	// exists to enforce; the cross-repo contract is asserted by PY-1's
-	// integration tests instead.
+	// Propagate the active tenant to the processor so it can authorize the
+	// call. runtimecontext returns "" in community builds, so the header is
+	// attached only when a scope bound a real tenant id. The header name is
+	// spelled out rather than imported, to keep this package free of any
+	// enterprise dependency.
 	if tenantID := runtimecontext.IDFromContext(ctx); tenantID != "" {
 		headers["X-Evo-Tenant-Id"] = tenantID
 	}
@@ -171,9 +170,13 @@ func (s *customMcpServerService) discoverTools(ctx context.Context, request mode
 	tools, err := httpclient.DoPostJSON[model.CustomMcpServerToolsResponse](
 		ctx,
 		fmt.Sprintf("%s/api/%s/custom-mcp-servers/discover-tools", s.cfgAIProcessorService.URL, s.cfgAIProcessorService.Version),
+		// The vault references travel instead of the resolved values: the
+		// processor reads the secret itself, so a plaintext credential no
+		// longer crosses the service boundary in a JSON body .
 		map[string]interface{}{
-			"url":     request.URL,
-			"headers": stringutils.JSONToStringMap(request.Headers),
+			"url":             request.URL,
+			"headers":         stringutils.JSONToStringMap(request.Headers),
+			"credential_refs": stringutils.JSONToStringMap(request.CredentialRefs),
 		},
 		headers,
 		http.StatusOK,
@@ -212,12 +215,44 @@ func (s *customMcpServerService) Test(ctx context.Context, id uuid.UUID) (*model
 	}, nil
 }
 
+// TestConnection runs the MCP handshake against arbitrary url/headers without a saved
+// server — powers the wizard's "test before save" (EVO-1739).
+func (s *customMcpServerService) TestConnection(ctx context.Context, rawURL string, headers map[string]string) (*model.TestResult, error) {
+	if err := validateTestConnectionURL(rawURL); err != nil {
+		return nil, err
+	}
+	return s.testConnection(ctx, rawURL, headers)
+}
+
+// validateTestConnectionURL requires an absolute http/https url with a host, since the
+// caller supplies it and the processor dials it. No private/loopback blocklist: a
+// self-hosted Evolution normally runs its MCP servers on the same private network.
+func validateTestConnectionURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return apierrors.New(apierrors.ValidationError, "url is required", http.StatusBadRequest)
+	}
+
+	parsed, err := neturl.Parse(trimmed)
+	if err != nil {
+		return apierrors.New(apierrors.ValidationError, "url is not a valid URL", http.StatusBadRequest)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return apierrors.New(apierrors.ValidationError, "url must use the http or https scheme", http.StatusBadRequest)
+	}
+	if parsed.Host == "" {
+		return apierrors.New(apierrors.ValidationError, "url must include a host", http.StatusBadRequest)
+	}
+
+	return nil
+}
+
 // EVO-2139: delegate the MCP connection test to the processor, which owns
 // the real handshake (POST JSON-RPC 2.0 `initialize`) via Google ADK's
 // MCPToolset. The previous implementation did a raw `GET /health` from Go
 // and failed for every compliant MCP server — the route does not exist in
 // the MCP spec. Mirrors the discoverTools delegation pattern above,
-// including X-Evo-Tenant-Id propagation (see EVO-1623).
+// including X-Evo-Tenant-Id propagation.
 func (s *customMcpServerService) testConnection(ctx context.Context, url string, headers map[string]string) (*model.TestResult, error) {
 	token, err := contextutils.GetToken(ctx)
 	if err != nil {
